@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# vcable: a tiny virtual-cable helper for this demo.
+#
+# A "virtual cable" is just a veth pair whose two ends live in two different
+# network namespaces. This script wraps the four `ip` commands needed to make
+# one, and is idempotent (it removes stale ends first).
+#
+# Usage:
+#   vcable create --ns-a NS_A --if-a IF_A --ns-b NS_B --if-b IF_B
+#   vcable delete --ns-a NS_A --if-a IF_A --ns-b NS_B --if-b IF_B
+#
+# Example:
+#   vcable create --ns-a xdp-sender --if-a veth1 \
+#                 --ns-b xdp-receiver --if-b veth2
+
+set -euo pipefail
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
+
+usage() {
+    sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+cmd="${1:-}"
+if [ -z "$cmd" ] || [ "$cmd" = "-h" ] || [ "$cmd" = "--help" ]; then
+    usage
+    exit 0
+fi
+shift
+
+NS_A=""
+IF_A=""
+NS_B=""
+IF_B=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --ns-a) NS_A="${2:-}"; shift 2 ;;
+        --if-a) IF_A="${2:-}"; shift 2 ;;
+        --ns-b) NS_B="${2:-}"; shift 2 ;;
+        --if-b) IF_B="${2:-}"; shift 2 ;;
+        *) echo "vcable: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+
+if [ -z "$NS_A" ] || [ -z "$IF_A" ] || [ -z "$NS_B" ] || [ -z "$IF_B" ]; then
+    echo "vcable: --ns-a, --if-a, --ns-b and --if-b are required" >&2
+    usage >&2
+    exit 2
+fi
+
+require_root "$0" "$cmd" --ns-a "$NS_A" --if-a "$IF_A" --ns-b "$NS_B" --if-b "$IF_B"
+
+ns_exists() {
+    ip netns exec "$1" true >/dev/null 2>&1
+}
+
+delete_ends() {
+    # Deleting one end of a veth pair removes its peer too, so all of these
+    # are best-effort and may report "not found" on a second pass.
+    ip -n "$NS_A" link del "$IF_A" 2>/dev/null || true
+    ip -n "$NS_B" link del "$IF_B" 2>/dev/null || true
+    ip link del "$IF_A" 2>/dev/null || true
+    ip link del "$IF_B" 2>/dev/null || true
+}
+
+case "$cmd" in
+    create)
+        if ! ns_exists "$NS_A"; then
+            echo "vcable: namespace '$NS_A' does not exist (create it first)" >&2
+            exit 1
+        fi
+        if ! ns_exists "$NS_B"; then
+            echo "vcable: namespace '$NS_B' does not exist (create it first)" >&2
+            exit 1
+        fi
+
+        delete_ends
+
+        ip link add "$IF_A" type veth peer name "$IF_B"
+        ip link set "$IF_A" netns "$NS_A"
+        ip link set "$IF_B" netns "$NS_B"
+        ip -n "$NS_A" link set "$IF_A" up
+        ip -n "$NS_B" link set "$IF_B" up
+
+        MAC_A="$(ip -n "$NS_A" link show dev "$IF_A" | awk '/link\/ether/ {print $2}')"
+        MAC_B="$(ip -n "$NS_B" link show dev "$IF_B" | awk '/link\/ether/ {print $2}')"
+        echo "VCABLE created ns_a=$NS_A if_a=$IF_A mac_a=$MAC_A ns_b=$NS_B if_b=$IF_B mac_b=$MAC_B"
+        ;;
+
+    delete)
+        delete_ends
+        echo "VCABLE deleted ns_a=$NS_A if_a=$IF_A ns_b=$NS_B if_b=$IF_B"
+        ;;
+
+    *)
+        echo "vcable: unknown command: $cmd" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
